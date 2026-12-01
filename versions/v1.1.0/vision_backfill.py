@@ -1,0 +1,1584 @@
+# -*- coding: utf-8 -*-
+"""
+视力数据从数据表回填到信息表（PyQt 桌面工具）
+
+安装依赖：
+    pip install PyQt6 openpyxl pypinyin xlrd xlwt xlutils pyinstaller
+
+打包单文件 exe：
+    pyinstaller --onefile --windowed --collect-all pypinyin --collect-all xlrd --name 视力数据回填工具 vision_backfill.py
+    （xlwt / xlutils 为源码中的直接 import，PyInstaller 会自动收集）
+
+自检（不启动界面，验证核心逻辑）：
+    python vision_backfill.py --selftest
+"""
+
+import os
+import re
+import sys
+import difflib
+import unicodedata
+import traceback
+from datetime import date, datetime
+
+import xlwt
+from openpyxl import Workbook, load_workbook
+from openpyxl.utils import column_index_from_string
+from openpyxl.utils.datetime import from_excel, to_excel
+from pypinyin import Style, lazy_pinyin
+from xlutils.filter import XLRDReader, XLWTWriter, process
+
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QShortcut
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+GENDER_FIELD = "性别"
+VISION_FIELDS = [
+    "左眼裸眼视力", "右眼裸眼视力",
+    "左眼球镜", "右眼球镜",
+    "左眼柱镜", "右眼柱镜",
+    "左眼轴位", "右眼轴位",
+]
+DATA_FIELDS = ["姓名", "出生日期", GENDER_FIELD] + VISION_FIELDS
+OK_FIELD = "是否为角膜塑形镜（OK镜）佩戴者"
+INFO_FIELDS = DATA_FIELDS + ["备注", OK_FIELD]
+OPTIONAL_INFO_FIELDS = {OK_FIELD}
+OK_DEFAULT = "否"
+
+TEXT_NOT_FOUND = "未查询到"
+TEXT_CONFLICT = "同名同生日多条记录"
+
+EXTRA_SHEET_NAME = "异常信息记录"
+REASON_COLUMN = "异常原因"
+REASON_NOT_FOUND = "信息表中未找到"
+REASON_NO_KEY = "姓名、出生日期或性别缺失，无法匹配"
+REASON_NO_VISION = "同名同生日多条记录，无视力数据，已过滤"
+REASON_DATA_CONFLICT = "同名同生日多条记录（数据表），未写入信息表"
+REASON_INFO_CONFLICT = "同名同生日多行（信息表），未写入信息表"
+REASON_BOTH_CONFLICT = "同名同生日多条记录（数据表与信息表），未写入信息表"
+
+
+# --------------------------------------------------------------------------- #
+# 核心逻辑（与界面无关，便于测试）
+# --------------------------------------------------------------------------- #
+def clean_part(value):
+    """忽略大小写和空格：Unicode 标准化 -> 去所有空白 -> 小写。"""
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKC", str(value))
+    return re.sub(r"\s+", "", text).strip().lower()
+
+
+def name_key(value):
+    """姓名 -> 默认拼音、全拼连写、无声调、全小写、去空格。"""
+    text = unicodedata.normalize("NFKC", "" if value is None else str(value)).strip()
+    if not text:
+        return ""
+    return clean_part("".join(lazy_pinyin(text, style=Style.NORMAL)))
+
+
+def normalize_date(value):
+    """把各种常见出生日期写法统一为 YYYY-MM-DD；无法解析时返回清洗后的原串。"""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, bool):
+        return clean_part(value)
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if 19000101 <= num <= 21001231:
+            s = str(int(num))
+            try:
+                return date(int(s[:4]), int(s[4:6]), int(s[6:8])).isoformat()
+            except ValueError:
+                return clean_part(value)
+        if 1 <= num <= 2958465:
+            try:
+                return from_excel(num).date().isoformat()
+            except Exception:
+                return clean_part(value)
+        return clean_part(value)
+
+    s = unicodedata.normalize("NFKC", str(value)).strip()
+    if re.fullmatch(r"\d{8}", s):
+        try:
+            return date(int(s[:4]), int(s[4:6]), int(s[6:8])).isoformat()
+        except ValueError:
+            pass
+    s = re.sub(r"[年月日]", "-", s)
+    m = re.search(r"(\d{4})\D{1,4}(\d{1,2})\D{1,4}(\d{1,2})", s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except ValueError:
+            pass
+    return clean_part(s)
+
+
+GENDER_ALIASES = {
+    "男": "M", "男性": "M", "男生": "M", "m": "M", "male": "M", "boy": "M", "1": "M",
+    "女": "F", "女性": "F", "女生": "F", "f": "F", "female": "F", "girl": "F", "2": "F",
+}
+
+
+def gender_key(value):
+    """性别归一化为 M/F；无法识别时保留清洗后的原值（忽略大小写和空格）。"""
+    text = clean_part(value)
+    if not text:
+        return ""
+    return GENDER_ALIASES.get(text, text)
+
+
+def make_key(name_value, date_value, gender_value):
+    """匹配键 = (姓名拼音, 出生日期, 性别)；任一为空则不参与匹配。"""
+    nk = name_key(name_value)
+    dk = clean_part(normalize_date(date_value))
+    gk = gender_key(gender_value)
+    if not nk or not dk or not gk:
+        return None
+    return (nk, dk, gk)
+
+
+def cell_value(row_values, col_index):
+    if col_index is None:
+        return None
+    idx = int(col_index) - 1
+    return row_values[idx] if 0 <= idx < len(row_values) else None
+
+
+def row_is_empty(row_values):
+    return not any(v is not None and str(v).strip() != "" for v in row_values)
+
+
+# --------------------------------------------------------------------------- #
+# 文件读取层：同时支持 .xlsx 与 .xls
+# --------------------------------------------------------------------------- #
+def _get_xlrd():
+    try:
+        import xlrd
+    except ImportError as exc:
+        raise RuntimeError("读写 .xls 需要 xlrd / xlutils") from exc
+    return xlrd
+
+
+def _is_xls(path):
+    return str(path).lower().endswith(".xls")
+
+
+def sheet_names(path):
+    if _is_xls(path):
+        xlrd = _get_xlrd()
+        book = xlrd.open_workbook(path)
+        try:
+            return list(book.sheet_names())
+        finally:
+            book.release_resources()
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        return list(wb.sheetnames)
+    finally:
+        wb.close()
+
+
+def _xls_cell_value(cell, datemode):
+    xlrd = _get_xlrd()
+    if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+        return None
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        try:
+            return xlrd.xldate.xldate_as_datetime(cell.value, datemode)
+        except Exception:
+            return cell.value
+    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+        return bool(cell.value)
+    if cell.ctype == xlrd.XL_CELL_ERROR:
+        return None
+    return cell.value
+
+
+def _xls_rows(path, sheet_name):
+    xlrd = _get_xlrd()
+    book = xlrd.open_workbook(path)
+    try:
+        try:
+            sheet = book.sheet_by_name(sheet_name)
+        except Exception as exc:
+            raise ValueError("找不到工作表：" + sheet_name) from exc
+        return [
+            [_xls_cell_value(sheet.cell(r, c), book.datemode) for c in range(sheet.ncols)]
+            for r in range(sheet.nrows)
+        ]
+    finally:
+        book.release_resources()
+
+
+def read_header(path, sheet_name):
+    if _is_xls(path):
+        rows = _xls_rows(path, sheet_name)
+        return rows[0] if rows else []
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if sheet_name not in wb.sheetnames:
+            raise ValueError("找不到工作表：" + sheet_name)
+        ws = wb[sheet_name]
+        return list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ()))
+    finally:
+        wb.close()
+
+
+def read_table(path, sheet_name):
+    """返回 (表头, 非空数据行)，每行是值列表。"""
+    if _is_xls(path):
+        rows = _xls_rows(path, sheet_name)
+        if not rows:
+            return [], []
+        return rows[0], [row for row in rows[1:] if not row_is_empty(row)]
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if sheet_name not in wb.sheetnames:
+            raise ValueError("找不到工作表：" + sheet_name)
+        ws = wb[sheet_name]
+        header = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ()))
+        rows = [row for row in ws.iter_rows(min_row=2, values_only=True) if not row_is_empty(row)]
+        return header, rows
+    finally:
+        wb.close()
+
+
+def read_info_rows(path, sheet_name):
+    """返回 [(Excel 行号, 值列表)]，用于匹配；不负责写出。"""
+    if _is_xls(path):
+        rows = _xls_rows(path, sheet_name)
+        return [(index + 2, row) for index, row in enumerate(rows[1:]) if not row_is_empty(row)]
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if sheet_name not in wb.sheetnames:
+            raise ValueError("找不到工作表：" + sheet_name)
+        ws = wb[sheet_name]
+        return [
+            (row_no, row)
+            for row_no, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2)
+            if not row_is_empty(row)
+        ]
+    finally:
+        wb.close()
+
+
+def resolve_output_format(config):
+    """默认跟随信息表格式，也可由界面显式指定 xls / xlsx。"""
+    choice = str(config.get("output_format", "auto")).lower()
+    if choice in ("xls", "xlsx"):
+        return choice
+    return "xls" if _is_xls(config["info_path"]) else "xlsx"
+
+
+class _SingleSheetReader(XLRDReader):
+    """只把指定 sheet 复制进新 xls 工作簿，保留其样式与列宽。"""
+
+    def __init__(self, wb, filename, sheet_name):
+        super().__init__(wb, filename)
+        self.sheet_name = sheet_name
+
+    def __call__(self, first):
+        first.start()
+        for workbook, filename in self.get_workbooks():
+            first.workbook(workbook, filename)
+            sheet = workbook.sheet_by_name(self.sheet_name)
+            first.sheet(sheet, sheet.name)
+            for row_x in range(sheet.nrows):
+                first.row(row_x, row_x)
+                for col_x in range(sheet.row_len(row_x)):
+                    first.cell(row_x, col_x, row_x, col_x)
+            if getattr(workbook, "on_demand", False):
+                try:
+                    workbook.unload_sheet(workbook.sheet_names().index(self.sheet_name))
+                except Exception:
+                    pass
+        first.finish()
+
+
+def _style_from_openpyxl(cell):
+    """openpyxl 样式转 xlwt 样式（常用属性）。"""
+    style = xlwt.XFStyle()
+    font = cell.font
+    if font.name:
+        style.font.name = font.name
+    if font.sz:
+        style.font.height = int(font.sz * 20)
+    style.font.bold = bool(font.bold)
+    style.font.italic = bool(font.italic)
+    if cell.number_format and cell.number_format != "General":
+        style.num_format_str = cell.number_format
+    horizontal = getattr(cell.alignment, "horizontal", None)
+    if horizontal in ("left", "center", "right"):
+        style.alignment.horizont = horizontal
+    vertical = getattr(cell.alignment, "vertical", None)
+    if vertical in ("top", "center", "bottom"):
+        style.alignment.vert = vertical
+    if getattr(cell.alignment, "wrap_text", False):
+        style.alignment.wrap = 1
+    return style
+
+
+def _write_xlwt_value(worksheet, row, col, value, style):
+    if style is None:
+        style = xlwt.Style.default_style
+    if value is None or (isinstance(value, str) and value == ""):
+        worksheet.write(row, col, None, style)
+    elif isinstance(value, (datetime, date)):
+        worksheet.write(row, col, value, style)
+    elif isinstance(value, bool):
+        worksheet.write(row, col, bool(value), style)
+    elif isinstance(value, (int, float)):
+        worksheet.write(row, col, value, style)
+    else:
+        worksheet.write(row, col, str(value), style)
+
+
+def write_output_xlsx(config, changes):
+    """基于原信息表工作簿修改，保留信息表样式；结果文件只含所选信息表一个 sheet。"""
+    wb = load_workbook(config["info_path"], data_only=False)
+    if config["info_sheet"] not in wb.sheetnames:
+        raise ValueError("信息表中找不到所选工作表：" + config["info_sheet"])
+    ws = wb[config["info_sheet"]]
+    for row_no, col_index, value in changes:
+        ws.cell(row=row_no, column=col_index).value = value
+
+    for name in list(wb.sheetnames):
+        if name != config["info_sheet"]:
+            del wb[name]
+    wb.save(config["output_path"])
+    wb.close()
+
+
+def write_output_xls(config, changes):
+    """保留信息表格式写出 xls；源为 xls 时用 xlutils.copy 保样式。"""
+    xlrd = _get_xlrd()
+    rd_book = None
+    style_map = {}
+    if _is_xls(config["info_path"]):
+        rd_book = xlrd.open_workbook(config["info_path"], formatting_info=True)
+        writer = XLWTWriter()
+        process(_SingleSheetReader(rd_book, "unknown.xls", config["info_sheet"]), writer)
+        wb = writer.output[0][1]
+        styles = writer.style_list
+        worksheet = wb.get_sheet(0)
+        source_sheet = rd_book.sheet_by_name(config["info_sheet"])
+        for row_no, col_index, value in changes:
+            r, c = row_no - 1, col_index - 1
+            xf_index = source_sheet.cell(r, c).xf_index if r < source_sheet.nrows and c < source_sheet.ncols else None
+            style = styles[xf_index] if xf_index is not None and xf_index < len(styles) else None
+            _write_xlwt_value(worksheet, r, c, value, style)
+    else:
+        # xlsx -> xls：按原信息表逐格复制并尽量保留常用样式
+        wb = xlwt.Workbook()
+        sheet_name = (config["info_sheet"] or "信息")[:31]
+        worksheet = wb.add_sheet(sheet_name, cell_overwrite_ok=True)
+        source_wb = load_workbook(config["info_path"], data_only=False)
+        try:
+            source_ws = source_wb[config["info_sheet"]]
+            for r, row in enumerate(source_ws.iter_rows()):
+                for c, cell in enumerate(row):
+                    style = _style_from_openpyxl(cell)
+                    style_map[(r, c)] = style
+                    _write_xlwt_value(worksheet, r, c, cell.value, style)
+            for letter, dimension in source_ws.column_dimensions.items():
+                try:
+                    col_index = column_index_from_string(letter) - 1
+                    if dimension.width:
+                        worksheet.col(col_index).width = int(dimension.width * 256)
+                except Exception:
+                    pass
+        finally:
+            source_wb.close()
+        for row_no, col_index, value in changes:
+            _write_xlwt_value(worksheet, row_no - 1, col_index - 1, value, style_map.get((row_no - 1, col_index - 1)))
+
+    wb.save(config["output_path"])
+    if rd_book is not None:
+        rd_book.release_resources()
+
+
+def write_extra_xlsx(path, extra_header, extra_rows):
+    """异常信息记录单独写出为 xlsx。"""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = EXTRA_SHEET_NAME
+    ws.append(extra_header)
+    for row in extra_rows:
+        ws.append(row)
+    for index, value in enumerate(extra_header, start=1):
+        ws.column_dimensions[ws.cell(row=1, column=index).column_letter].width = min(
+            42, max(12, len(str(value)) * 2 + 2)
+        )
+    wb.save(path)
+    wb.close()
+
+
+def write_extra_xls(path, extra_header, extra_rows):
+    """异常信息记录单独写出为 xls。"""
+    wb = xlwt.Workbook()
+    ws = wb.add_sheet(EXTRA_SHEET_NAME)
+    for col_index, value in enumerate(extra_header):
+        _write_xlwt_value(ws, 0, col_index, value, None)
+        ws.col(col_index).width = 256 * min(42, max(12, len(str(value)) * 2 + 2))
+    for row_index, row in enumerate(extra_rows, start=1):
+        for col_index, value in enumerate(row):
+            _write_xlwt_value(ws, row_index, col_index, value, None)
+    wb.save(path)
+
+
+# --------------------------------------------------------------------------- #
+# 列名模糊自动匹配（左右眼、球镜/柱镜/轴位等冲突项不会被错配）
+# --------------------------------------------------------------------------- #
+FIELD_ALIASES = {
+    "姓名": ["姓名", "名字", "学生姓名", "学生名字", "name"],
+    "出生日期": ["出生日期", "出生年月日", "出生年月", "生日", "birth", "birthday", "dob"],
+    GENDER_FIELD: ["性别", "性别代码", "gender", "sex", "男女"],
+    "备注": ["备注", "说明", "附注", "remark", "note", "memo"],
+    OK_FIELD: [
+        OK_FIELD, "是否为角膜塑形镜OK镜佩戴者", "角膜塑形镜OK镜佩戴者",
+        "OK镜佩戴者", "是否佩戴OK镜", "OK镜", "ok镜", "ortho-k", "orthokeratology",
+    ],
+}
+
+
+def _norm_col(text):
+    text = unicodedata.normalize("NFKC", str(text))
+    return re.sub(r"[\s\u3000()（）\[\]【】:：/\\\-_.,，。]+", "", text).lower()
+
+
+def _aliases_for(field):
+    aliases = [field] + list(FIELD_ALIASES.get(field, []))
+    if field and field[0] in ("左", "右"):
+        aliases.extend([field[1:], field.replace("眼", "", 1), field[1:].replace("眼", "", 1)])
+    return aliases
+
+
+def _side(text):
+    if "左" in text:
+        return "左"
+    if "右" in text:
+        return "右"
+    return None
+
+
+def _metric(text):
+    return {token for token in ("裸眼", "球镜", "柱镜", "轴位") if token in text}
+
+
+def _field_compatible(field, column_text):
+    side_field, side_col = _side(field), _side(column_text)
+    if side_field and side_col and side_field != side_col:
+        return False
+    metric_field, metric_col = _metric(field), _metric(column_text)
+    if metric_col and metric_field and metric_col.isdisjoint(metric_field):
+        return False
+    return True
+
+
+def fuzzy_score(field, column_text):
+    if not _field_compatible(field, column_text):
+        return 0.0
+    col = _norm_col(column_text)
+    if not col:
+        return 0.0
+    best = 0.0
+    for alias in _aliases_for(field):
+        key = _norm_col(alias)
+        if not key:
+            continue
+        if key == col:
+            return 1.0
+        if (len(key) >= 2 and key in col) or (len(col) >= 2 and col in key):
+            best = max(best, 0.9)
+        best = max(best, difflib.SequenceMatcher(None, key, col).ratio())
+    return best
+
+
+def auto_map_fields(fields, columns, combos=None):
+    """columns 为 [(1 起始列号, 列名文本)]；返回 {字段: 列号}，可同时设置下拉框。"""
+    candidates = {}
+    for field in fields:
+        scored = [(fuzzy_score(field, text), index) for index, text in columns]
+        candidates[field] = sorted(
+            [(score, index) for score, index in scored if score >= 0.55],
+            key=lambda item: (-item[0], item[1]),
+        )
+    result = {}
+    used = set()
+    ordered_fields = sorted(
+        fields,
+        key=lambda field: candidates[field][0][0] if candidates[field] else -1,
+        reverse=True,
+    )
+    for field in ordered_fields:
+        for score, index in candidates[field]:
+            if index in used:
+                continue
+            result[field] = index
+            used.add(index)
+            if combos is not None and field in combos:
+                combos[field].setCurrentIndex(index)
+            break
+    return result
+
+
+def run_backfill(config, progress=None):
+    """执行回填，返回统计字典。config 中的列索引均为 1 起始。"""
+    def emit(percent, message):
+        if progress:
+            progress(percent, message)
+
+    emit(1, "正在读取工作表...")
+    info_header = read_header(config["info_path"], config["info_sheet"])
+    data_header, data_rows = read_table(config["data_path"], config["data_sheet"])
+    info_rows = read_info_rows(config["info_path"], config["info_sheet"])
+    data_map = config["data_map"]
+    info_map = config["info_map"]
+    emit(8, "数据表读取 %d 行" % len(data_rows))
+    emit(15, "信息表读取 %d 行" % len(info_rows))
+
+    def has_vision(row):
+        for field in VISION_FIELDS:
+            value = cell_value(row, data_map[field])
+            if value is not None and str(value).strip() != "":
+                return True
+        return False
+
+    data_groups = {}
+    for row in data_rows:
+        key = make_key(cell_value(row, data_map["姓名"]), cell_value(row, data_map["出生日期"]), cell_value(row, data_map[GENDER_FIELD]))
+        if key is not None:
+            data_groups.setdefault(key, []).append(row)
+
+    # 同名同生日的多条记录：无视力数据的行直接过滤，不参与冲突判断，
+    # 但仍列入异常信息记录，便于人工核对。
+    no_vision_rows = set()
+    for rows in data_groups.values():
+        if len(rows) > 1:
+            for row in rows:
+                if not has_vision(row):
+                    no_vision_rows.add(id(row))
+    usable_groups = {
+        key: [row for row in rows if id(row) not in no_vision_rows]
+        for key, rows in data_groups.items()
+    }
+    usable_groups = {key: rows for key, rows in usable_groups.items() if rows}
+
+    info_groups = {}
+    for row_no, row in info_rows:
+        key = make_key(cell_value(row, info_map["姓名"]), cell_value(row, info_map["出生日期"]), cell_value(row, info_map[GENDER_FIELD]))
+        if key is not None:
+            info_groups.setdefault(key, []).append(row_no)
+    emit(25, "正在建立匹配索引...")
+
+    stats = {
+        "info_rows": len(info_rows),
+        "matched": 0,
+        "unmatched_info": 0,
+        "conflict_rows": 0,
+        "conflict_keys": 0,
+        "ok_filled": 0,
+        "extra_rows": 0,
+        "extra_unmatched": 0,
+        "extra_data_conflict": 0,
+        "extra_info_conflict": 0,
+        "extra_both_conflict": 0,
+        "extra_no_key": 0,
+        "extra_no_vision": 0,
+    }
+    conflict_keys = set()
+    data_conflict_keys = set()
+    info_conflict_keys = set()
+    changes = []
+    total = max(1, len(info_rows))
+    step = max(1, total // 100)
+
+    for index, (row_no, row) in enumerate(info_rows, start=1):
+        key = make_key(cell_value(row, info_map["姓名"]), cell_value(row, info_map["出生日期"]), cell_value(row, info_map[GENDER_FIELD]))
+        if key is not None and key in usable_groups:
+            duplicate_in_data = len(usable_groups[key]) > 1
+            duplicate_in_info = len(info_groups.get(key, [])) > 1
+            if duplicate_in_data or duplicate_in_info:
+                conflict_keys.add(key)
+                if duplicate_in_data:
+                    data_conflict_keys.add(key)
+                if duplicate_in_info:
+                    info_conflict_keys.add(key)
+                for field in VISION_FIELDS:
+                    changes.append((row_no, info_map[field], None))
+                changes.append((row_no, info_map["备注"], TEXT_CONFLICT))
+                stats["conflict_rows"] += 1
+            else:
+                source_row = usable_groups[key][0]
+                for field in VISION_FIELDS:
+                    changes.append((row_no, info_map[field], cell_value(source_row, data_map[field])))
+                stats["matched"] += 1
+        else:
+            changes.append((row_no, info_map["备注"], TEXT_NOT_FOUND))
+            stats["unmatched_info"] += 1
+
+        if index % step == 0:
+            emit(25 + int(55 * index / total), "处理信息表 %d / %d 行" % (index, total))
+
+    # OK 镜佩戴者：凡最终有视力数据的信息表行，默认填写「否」。
+    # 只在该列已配置映射时写入；冲突行视力已留白，不写入。
+    ok_col = info_map.get(OK_FIELD)
+    if ok_col:
+        final_values = {}
+        for row_no, col_index, value in changes:
+            final_values[(row_no, col_index)] = value
+        for row_no, row in info_rows:
+            has_vision = False
+            for field in VISION_FIELDS:
+                col = info_map[field]
+                value = final_values.get((row_no, col), cell_value(row, col))
+                if value is not None and str(value).strip() != "":
+                    has_vision = True
+                    break
+            if has_vision:
+                changes.append((row_no, int(ok_col), OK_DEFAULT))
+                stats["ok_filled"] += 1
+
+    # 异常信息记录：信息表查无此人、姓名/生日缺失无法匹配、同名同生日无视力数据被过滤，
+    # 以及因同名同生日冲突而未写入信息表的数据表行（该键的所有有效行都列出）。
+    extra_entries = []
+    for row in data_rows:
+        key = make_key(cell_value(row, data_map["姓名"]), cell_value(row, data_map["出生日期"]), cell_value(row, data_map[GENDER_FIELD]))
+        if key is None:
+            reason = REASON_NO_KEY
+            stats["extra_no_key"] += 1
+        elif id(row) in no_vision_rows:
+            reason = REASON_NO_VISION
+            stats["extra_no_vision"] += 1
+        elif key not in info_groups:
+            reason = REASON_NOT_FOUND
+            stats["extra_unmatched"] += 1
+        elif key in conflict_keys:
+            if key in data_conflict_keys and key in info_conflict_keys:
+                reason = REASON_BOTH_CONFLICT
+                stats["extra_both_conflict"] += 1
+            elif key in data_conflict_keys:
+                reason = REASON_DATA_CONFLICT
+                stats["extra_data_conflict"] += 1
+            else:
+                reason = REASON_INFO_CONFLICT
+                stats["extra_info_conflict"] += 1
+        else:
+            continue
+        extra_entries.append((reason, row))
+    stats["extra_rows"] = len(extra_entries)
+    emit(82, "正在生成异常信息记录列表...")
+
+    info_col_to_field = {info_map[field]: field for field in INFO_FIELDS if field in info_map}
+    info_vision_fields = []
+    for col in range(1, len(info_header) + 1):
+        field = info_col_to_field.get(col)
+        if field in VISION_FIELDS and field not in info_vision_fields:
+            info_vision_fields.append(field)
+    vision_cols = [data_map[field] for field in info_vision_fields]
+    for field in VISION_FIELDS:
+        if data_map[field] not in vision_cols:
+            vision_cols.append(data_map[field])
+    ordered_cols = [col for col in range(1, len(data_header) + 1) if col not in vision_cols]
+    ordered_cols.extend(vision_cols)
+
+    extra_header = [REASON_COLUMN]
+    for col in ordered_cols:
+        value = cell_value(data_header, col)
+        extra_header.append(value if value is not None else "列%d" % col)
+    extra_rows = [
+        [reason] + [cell_value(row, col) for col in ordered_cols]
+        for reason, row in extra_entries
+    ]
+
+    output_format = resolve_output_format(config)
+    base, _ = os.path.splitext(config["output_path"])
+    output_path = base + "." + output_format
+    extra_path = str(config.get("extra_output_path") or "").strip()
+    if extra_path:
+        extra_base, _ = os.path.splitext(extra_path)
+        extra_path = extra_base + "." + output_format
+    else:
+        extra_path = base + "_异常信息记录." + output_format
+    if os.path.abspath(extra_path) == os.path.abspath(output_path):
+        extra_path = base + "_异常信息记录." + output_format
+    for path in (output_path, extra_path):
+        out_dir = os.path.dirname(os.path.abspath(path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+    write_config = dict(config)
+    write_config["output_path"] = output_path
+    emit(90, "正在写出信息表结果...")
+    if output_format == "xls":
+        write_output_xls(write_config, changes)
+    else:
+        write_output_xlsx(write_config, changes)
+    emit(96, "正在写出异常信息记录...")
+    if output_format == "xls":
+        write_extra_xls(extra_path, extra_header, extra_rows)
+    else:
+        write_extra_xlsx(extra_path, extra_header, extra_rows)
+
+    stats["conflict_keys"] = len(conflict_keys)
+    stats["output"] = output_path
+    stats["extra_output"] = extra_path
+    stats["output_format"] = output_format
+    stats["info_sheet"] = config["info_sheet"]
+    emit(100, "处理完成")
+    return stats
+
+
+# --------------------------------------------------------------------------- #
+# 界面
+# --------------------------------------------------------------------------- #
+class TablePanel(QGroupBox):
+    """单个表的文件选择、sheet 选择与字段映射区（双列紧凑布局）。"""
+
+    def __init__(self, title, fields, object_name, optional=(), note=""):
+        super().__init__(title)
+        self.setObjectName(object_name)
+        self.fields = fields
+        self.optional = set(optional)
+        self.path_edit = QLineEdit()
+        self.path_edit.setReadOnly(True)
+        self.path_edit.setPlaceholderText("尚未选择 .xls / .xlsx 文件")
+        browse_btn = QPushButton("浏览文件")
+        browse_btn.clicked.connect(self.choose_file)
+
+        self.sheet_combo = QComboBox()
+        self.sheet_combo.currentIndexChanged.connect(self._refresh_columns)
+
+        self.mapping_combos = {}
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(7)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        for index, field in enumerate(fields):
+            row, column = divmod(index, 2)
+            label = QLabel(field)
+            label.setProperty("class", "fieldLabel")
+            combo = QComboBox()
+            combo.addItem("（不选择）", None)
+            grid.addWidget(label, row, column * 2)
+            grid.addWidget(combo, row, column * 2 + 1)
+            self.mapping_combos[field] = combo
+
+        file_row = QHBoxLayout()
+        file_row.addWidget(QLabel("文件："))
+        file_row.addWidget(self.path_edit, 1)
+        file_row.addWidget(browse_btn)
+        sheet_row = QHBoxLayout()
+        sheet_row.addWidget(QLabel("工作表："))
+        sheet_row.addWidget(self.sheet_combo, 1)
+
+        separator = QFrame()
+        separator.setFrameShape(QFrame.Shape.HLine)
+        separator.setStyleSheet("color:#dce4ef;")
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(9)
+        layout.addLayout(file_row)
+        layout.addLayout(sheet_row)
+        layout.addWidget(separator)
+        layout.addLayout(grid)
+        layout.addStretch(1)
+        if note:
+            note_label = QLabel(note)
+            note_label.setObjectName("panelNote")
+            note_label.setWordWrap(True)
+            layout.addWidget(note_label)
+
+    def choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择%s文件" % self.title(), "", "Excel 文件 (*.xlsx *.xls)"
+        )
+        if not path:
+            return
+        try:
+            names = sheet_names(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "打开失败", str(exc))
+            return
+        if not names:
+            QMessageBox.warning(self, "提示", "该文件没有工作表。")
+            return
+        self.path_edit.setText(path)
+        self.sheet_combo.blockSignals(True)
+        self.sheet_combo.clear()
+        self.sheet_combo.addItems(names)
+        self.sheet_combo.setCurrentIndex(0)
+        self.sheet_combo.blockSignals(False)
+        self._refresh_columns()
+
+    def _refresh_columns(self):
+        for combo in self.mapping_combos.values():
+            combo.clear()
+            combo.addItem("（不选择）", None)
+
+        path = self.path_edit.text().strip()
+        if not path or self.sheet_combo.currentIndex() < 0:
+            return
+        try:
+            header = read_header(path, self.sheet_combo.currentText())
+        except Exception as exc:
+            QMessageBox.warning(self, "读取列名失败", str(exc))
+            return
+
+        columns = []
+        for index, name in enumerate(header, start=1):
+            text = str(name) if name is not None else "列%d" % index
+            columns.append((index, text))
+            for combo in self.mapping_combos.values():
+                combo.addItem(text, index)
+
+        auto_map_fields(self.fields, columns, self.mapping_combos)
+
+    def mapping(self):
+        result = {}
+        for field in self.fields:
+            index = self.mapping_combos[field].currentData()
+            if index is None:
+                if field in self.optional:
+                    continue
+                raise ValueError("请为【%s】配置字段：%s" % (self.title(), field))
+            result[field] = int(index)
+        if len(set(result.values())) != len(result):
+            raise ValueError("【%s】中不同字段不能映射到同一列。" % self.title())
+        return result
+
+
+class BackfillThread(QThread):
+    progress = pyqtSignal(int, str)
+    succeeded = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self.config = config
+
+    def run(self):
+        try:
+            stats = run_backfill(self.config, self._emit_progress)
+            self.succeeded.emit(stats)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+    def _emit_progress(self, percent, message):
+        self.progress.emit(percent, message)
+
+
+APP_QSS = """
+QWidget { font-family: "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", sans-serif;
+          font-size: 13px; color: #1f2937; }
+QMainWindow { background: #eef2f8; }
+QFrame#header { background: #1e3a5f; border: none; }
+QLabel#appTitle { color: #ffffff; font-size: 22px; font-weight: bold; }
+QLabel#subTitle, QLabel#authorLabel { color: #c9d9ee; font-size: 12px; }
+QPushButton#fullBtn { background: #345b8c; color: #ffffff; border: 1px solid #5b80ad;
+                      border-radius: 6px; padding: 6px 14px; }
+QPushButton#fullBtn:hover { background: #4a72a5; }
+QScrollArea { border: none; background: transparent; }
+QGroupBox#dataPanel, QGroupBox#infoPanel { background: #ffffff; border: 1px solid #dce4ef;
+        border-radius: 10px; margin-top: 18px; padding: 16px; }
+QGroupBox#dataPanel { border-top: 3px solid #3b82f6; }
+QGroupBox#infoPanel { border-top: 3px solid #10b981; }
+QGroupBox::title { subcontrol-origin: margin; left: 16px; padding: 0 5px;
+                   font-size: 15px; font-weight: bold; color: #1f2937; }
+QLabel.fieldLabel { color: #475569; }
+QLabel#panelNote { color: #1e40af; background: #eff6ff; border: 1px solid #bfdbfe;
+                   border-radius: 6px; padding: 8px 10px; }
+QComboBox, QLineEdit { background: #ffffff; border: 1px solid #cbd5e1;
+                       border-radius: 6px; padding: 5px 8px; min-height: 22px; }
+QComboBox:focus, QLineEdit:focus { border-color: #3b82f6; }
+QPushButton { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px;
+              padding: 6px 12px; }
+QPushButton:hover { background: #eaf2ff; }
+QPushButton#runBtn { background: #2563eb; color: #ffffff; font-size: 15px;
+                     font-weight: bold; padding: 10px 26px; border: 1px solid #1d4ed8;
+                     border-radius: 8px; }
+QPushButton#runBtn:hover { background: #1d4ed8; }
+QPushButton#runBtn:disabled { background: #94a3b8; border-color: #94a3b8; }
+QFrame#footer { background: #ffffff; border-top: 1px solid #dce4ef; }
+QProgressBar { border: 1px solid #cbd5e1; border-radius: 6px; text-align: center;
+               background: #f1f5f9; }
+QProgressBar::chunk { background: #2563eb; border-radius: 5px; }
+"""
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("视力数据回填工具  ·  作者：郗旺")
+        self.setStyleSheet(APP_QSS)
+        self.thread = None
+
+        header = QFrame()
+        header.setObjectName("header")
+        head_layout = QHBoxLayout(header)
+        head_layout.setContentsMargins(22, 12, 22, 12)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        app_title = QLabel("视力数据回填工具")
+        app_title.setObjectName("appTitle")
+        subtitle = QLabel("数据表 → 信息表　|　姓名拼音 + 出生日期 + 性别精确匹配　|　导出保持信息表原格式")
+        subtitle.setObjectName("subTitle")
+        title_box.addWidget(app_title)
+        title_box.addWidget(subtitle)
+        head_layout.addLayout(title_box)
+        head_layout.addStretch(1)
+        author = QLabel("作者：郗旺")
+        author.setObjectName("authorLabel")
+        head_layout.addWidget(author)
+        self.full_btn = QPushButton("退出全屏 (F11)")
+        self.full_btn.setObjectName("fullBtn")
+        self.full_btn.clicked.connect(self.toggle_fullscreen)
+        head_layout.addWidget(self.full_btn)
+        QShortcut(Qt.Key.Key_F11, self, activated=self.toggle_fullscreen)
+
+        self.data_panel = TablePanel("① 数据表（来源）", DATA_FIELDS, "dataPanel")
+        self.info_panel = TablePanel(
+            "② 信息表（回填目标）", INFO_FIELDS, "infoPanel",
+            optional=OPTIONAL_INFO_FIELDS,
+            note="说明：是否为角膜塑形镜（OK镜）佩戴者默认填写否，请根据实际情况修改。",
+        )
+        body = QHBoxLayout()
+        body.setContentsMargins(14, 14, 14, 14)
+        body.setSpacing(14)
+        for panel in (self.data_panel, self.info_panel):
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            area.setWidget(panel)
+            body.addWidget(area)
+
+        footer = QFrame()
+        footer.setObjectName("footer")
+        foot = QVBoxLayout(footer)
+        foot.setContentsMargins(16, 10, 16, 12)
+        foot.setSpacing(8)
+
+        output_row = QHBoxLayout()
+        self.format_combo = QComboBox()
+        self.format_combo.addItems(["跟随信息表（默认）", "xls", "xlsx"])
+        self.format_combo.currentIndexChanged.connect(self.on_format_changed)
+        output_row.addWidget(QLabel("导出格式："))
+        output_row.addWidget(self.format_combo)
+        output_row.addSpacing(16)
+        output_row.addWidget(QLabel("回填结果："))
+        self.out_edit = QLineEdit()
+        self.out_edit.setReadOnly(True)
+        self.out_edit.setPlaceholderText("选择回填结果保存位置")
+        output_row.addWidget(self.out_edit, 1)
+        out_btn = QPushButton("选择...")
+        out_btn.clicked.connect(self.choose_output)
+        output_row.addWidget(out_btn)
+        output_row.addSpacing(16)
+        output_row.addWidget(QLabel("异常信息："))
+        self.extra_edit = QLineEdit()
+        self.extra_edit.setReadOnly(True)
+        self.extra_edit.setPlaceholderText("自动填写，也可另行选择")
+        output_row.addWidget(self.extra_edit, 1)
+        extra_btn = QPushButton("选择...")
+        extra_btn.clicked.connect(self.choose_extra)
+        output_row.addWidget(extra_btn)
+
+        action_row = QHBoxLayout()
+        self.run_btn = QPushButton("开始回填")
+        self.run_btn.setObjectName("runBtn")
+        self.run_btn.clicked.connect(self.run)
+        self.progress = QProgressBar()
+        self.progress.setValue(0)
+        self.status = QLabel("就绪")
+        self.status.setMinimumWidth(180)
+        action_row.addWidget(self.run_btn)
+        action_row.addWidget(self.progress, 1)
+        action_row.addWidget(self.status)
+        foot.addLayout(output_row)
+        foot.addLayout(action_row)
+
+        root = QVBoxLayout()
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(header)
+        root.addLayout(body, 1)
+        root.addWidget(footer)
+        container = QWidget()
+        container.setLayout(root)
+        self.setCentralWidget(container)
+        self.resize(1440, 900)
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized()
+            self.full_btn.setText("全屏显示 (F11)")
+        else:
+            self.showFullScreen()
+            self.full_btn.setText("退出全屏 (F11)")
+            self.status.setText("全屏模式：按 F11 或右上角按钮退出")
+
+    def effective_export_format(self):
+        text = self.format_combo.currentText()
+        if text.startswith("跟随"):
+            return "xls" if _is_xls(self.info_panel.path_edit.text().strip()) else "xlsx"
+        return "xls" if text == "xls" else "xlsx"
+
+    def on_format_changed(self):
+        ext = "." + self.effective_export_format()
+        for edit in (self.out_edit, self.extra_edit):
+            text = edit.text().strip()
+            if text:
+                edit.setText(os.path.splitext(text)[0] + ext)
+
+    def _suggest_output(self):
+        return os.path.join(os.path.expanduser("~"), "Desktop", "视力数据回填结果." + self.effective_export_format())
+
+    def _default_extra_path(self):
+        out_text = self.out_edit.text().strip() or self._suggest_output()
+        base, _ = os.path.splitext(out_text)
+        return base + "_异常信息记录." + self.effective_export_format()
+
+    def choose_output(self):
+        fmt = self.effective_export_format()
+        current = self.out_edit.text().strip() or self._suggest_output()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "选择回填结果保存位置", current,
+            "Excel 97-2003 工作簿 (*.xls)" if fmt == "xls" else "Excel 工作簿 (*.xlsx)",
+        )
+        if not path:
+            return
+        self.out_edit.setText(os.path.splitext(path)[0] + "." + fmt)
+        if not self.extra_edit.text().strip():
+            self.extra_edit.setText(self._default_extra_path())
+
+    def choose_extra(self):
+        fmt = self.effective_export_format()
+        suggested = self.extra_edit.text().strip() or self._default_extra_path()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "选择异常信息记录文件保存位置", suggested,
+            "Excel 97-2003 工作簿 (*.xls)" if fmt == "xls" else "Excel 工作簿 (*.xlsx)",
+        )
+        if path:
+            self.extra_edit.setText(os.path.splitext(path)[0] + "." + fmt)
+
+    def run(self):
+        for panel in (self.data_panel, self.info_panel):
+            path = panel.path_edit.text().strip()
+            if not path or not os.path.isfile(path):
+                QMessageBox.warning(self, "缺少文件", "请先选择【%s】的 .xls / .xlsx 文件。" % panel.title())
+                return
+            if panel.sheet_combo.currentIndex() < 0:
+                QMessageBox.warning(self, "缺少工作表", "请选择【%s】的工作表。" % panel.title())
+                return
+        try:
+            data_map = self.data_panel.mapping()
+            info_map = self.info_panel.mapping()
+        except ValueError as exc:
+            QMessageBox.warning(self, "映射未完成", str(exc))
+            return
+
+        out_path = self.out_edit.text().strip()
+        extra_path = self.extra_edit.text().strip()
+        if not out_path or not extra_path:
+            QMessageBox.warning(self, "缺少保存路径", "请先选择【回填结果】和【异常信息】两个保存位置。")
+            return
+        export_format = self.effective_export_format()
+        out_path = os.path.splitext(out_path)[0] + "." + export_format
+        extra_path = os.path.splitext(extra_path)[0] + "." + export_format
+        if os.path.abspath(out_path) == os.path.abspath(extra_path):
+            QMessageBox.warning(self, "路径冲突", "两个输出文件不能使用同一路径。")
+            return
+        originals = {
+            os.path.abspath(self.data_panel.path_edit.text().strip()),
+            os.path.abspath(self.info_panel.path_edit.text().strip()),
+        }
+        if os.path.abspath(out_path) in originals or os.path.abspath(extra_path) in originals:
+            QMessageBox.warning(self, "路径冲突", "输出路径不能覆盖原数据表或原信息表。")
+            return
+
+        config = {
+            "data_path": self.data_panel.path_edit.text().strip(),
+            "data_sheet": self.data_panel.sheet_combo.currentText(),
+            "info_path": self.info_panel.path_edit.text().strip(),
+            "info_sheet": self.info_panel.sheet_combo.currentText(),
+            "data_map": data_map,
+            "info_map": info_map,
+            "output_path": out_path,
+            "extra_output_path": extra_path,
+            "output_format": export_format,
+        }
+
+        self.run_btn.setEnabled(False)
+        self.progress.setValue(0)
+        self.status.setText("处理中...")
+        self.thread = BackfillThread(config, self)
+        self.thread.progress.connect(self.on_progress)
+        self.thread.succeeded.connect(self.on_success)
+        self.thread.failed.connect(self.on_failed)
+        self.thread.finished.connect(self.on_thread_finished)
+        self.thread.start()
+
+    def on_progress(self, percent, message):
+        self.progress.setValue(percent)
+        self.status.setText(message)
+
+    def on_success(self, stats):
+        text = (
+            "处理完成！\n\n"
+            "信息表有效行数：%d\n"
+            "成功匹配：%d 行\n"
+            "未查询到：%d 行\n"
+            "冲突行数：%d 行（涉及 %d 组姓名+生日）\n"
+            "异常信息记录：%d 行\n"
+            "  信息表未找到：%d 行，数据表冲突：%d 行，\n"
+            "  信息表冲突：%d 行，双方冲突：%d 行，信息缺失：%d 行，\n"
+            "  同名同生日无视力数据已过滤：%d 行\n"
+            "OK 镜佩戴者默认填「否」：%d 行\n"
+            "导出格式：%s\n\n"
+            "回填结果：%s\n"
+            "异常信息：%s"
+        ) % (
+            stats["info_rows"], stats["matched"], stats["unmatched_info"],
+            stats["conflict_rows"], stats["conflict_keys"], stats["extra_rows"],
+            stats["extra_unmatched"], stats["extra_data_conflict"],
+            stats["extra_info_conflict"], stats["extra_both_conflict"],
+            stats["extra_no_key"], stats["extra_no_vision"],
+            stats["ok_filled"],
+            stats["output_format"].upper(),
+            stats["output"], stats["extra_output"],
+        )
+        QMessageBox.information(self, "完成", text)
+        self.status.setText("完成")
+
+    def on_failed(self, message):
+        detail = message if len(message) <= 1500 else message[:1500] + "\n...(已截断)"
+        QMessageBox.critical(self, "执行失败", detail)
+        self.status.setText("失败")
+
+    def on_thread_finished(self):
+        self.run_btn.setEnabled(True)
+
+
+# --------------------------------------------------------------------------- #
+# 自检
+# --------------------------------------------------------------------------- #
+def self_test():
+    import tempfile
+    from openpyxl import Workbook
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        data_path = os.path.join(temp_dir, "data.xlsx")
+        info_path = os.path.join(temp_dir, "info.xlsx")
+        out_path = os.path.join(temp_dir, "out.xlsx")
+        extra_out_path = os.path.join(temp_dir, "out_extra.xlsx")
+
+        def drow(name, dob, left_naked, right_naked, left_sph, right_sph,
+                 left_cyl, right_cyl, left_axis, right_axis, extra="附加", gender="男"):
+            return [name, dob, gender, right_naked, left_naked, extra,
+                    left_sph, right_sph, left_cyl, right_cyl, left_axis, right_axis]
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "数据"
+        ws.append(DATA_FIELDS[:3] + ["右眼裸眼视力", "左眼裸眼视力", "额外列"] + DATA_FIELDS[5:])
+        ws.append(drow("张三", "1990/1/2", 1.0, 1.0, -1.0, -1.0, -0.5, -0.5, 180, 180))
+        ws.append(drow("张三", "1990-01-02", 0.8, 0.8, -2.0, -2.0, 0, 0, 90, 90))
+        ws.append(drow("李四", "1991/3/4", 1.1, 1.2, -3.0, -2.5, -0.75, -0.5, 120, 110))
+        ws.append(drow("王五", "1992/5/6", 0.7, 0.6, 1.0, 1.5, 0.5, 0.25, 45, 60))
+        ws.append(drow("赵 六", "1993年6月7日", 0.9, 1.0, -1.5, -1.25, -0.25, -0.5, 30, 40))
+        ws.append(drow("周八", "1995/8/9", 0.9, 0.9, -1.0, -1.0, 0, 0, 180, 180))
+        ws.append(drow("吴九", to_excel(datetime(1996, 9, 10)), 1.0, 1.0, 0, 0, 0, 0, 90, 90))
+        wb.create_sheet("无关sheet").append(["忽略"])
+        wb.save(data_path)
+
+        info_header = [
+            "姓名", "出生日期", "右眼裸眼视力", "左眼裸眼视力",
+            "右眼球镜", "左眼球镜", "右眼柱镜", "左眼柱镜",
+            "右眼轴位", "左眼轴位", "备注", OK_FIELD, "班级", GENDER_FIELD,
+        ]
+
+        def irow(name, dob, remark, cls, ok=None, gender="男"):
+            return [name, dob, 0.5, 0.5, -9.0, -9.0, -9.0, -9.0, 1, 1, remark, ok, cls, gender]
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "信息"
+        ws.append(info_header)
+        ws.append(irow("张三", "1990-01-02", "原备注1", "一班"))
+        ws.append(irow("李四", "1991-03-04", "原备注2", "一班", ok="是"))
+        ws.append(irow("赵六", "1993/6/7", "原备注3", "二班"))
+        ws.append(irow("孙七", "1994-07-08", "原备注4", "二班", ok="是"))
+        ws.append(irow("周八", "1995-08-09", "原备注5", "三班"))
+        ws.append(irow("周八", "1995/8/9", "原备注6", "三班"))
+        ws.append(irow("吴九", "1996/9/10", "原备注7", "三班"))
+        wb.create_sheet("其他").append(["忽略"])
+        wb.save(info_path)
+
+        def mapping(header, fields):
+            return {field: list(header).index(field) + 1 for field in fields}
+
+        data_header = read_header(data_path, "数据")
+        info_header = read_header(info_path, "信息")
+
+        stats = run_backfill({
+            "data_path": data_path, "data_sheet": "数据",
+            "info_path": info_path, "info_sheet": "信息",
+            "data_map": mapping(data_header, DATA_FIELDS),
+            "info_map": mapping(info_header, INFO_FIELDS),
+            "output_path": out_path,
+            "extra_output_path": extra_out_path,
+        })
+        assert stats["info_rows"] == 7, stats
+        assert stats["matched"] == 3, stats
+        assert stats["unmatched_info"] == 1, stats
+        assert stats["conflict_rows"] == 3, stats
+        assert stats["conflict_keys"] == 2, stats
+        assert stats["ok_filled"] == 4, stats
+        assert stats["extra_rows"] == 4, stats
+        assert stats["extra_unmatched"] == 1, stats
+        assert stats["extra_data_conflict"] == 2, stats
+        assert stats["extra_info_conflict"] == 1, stats
+        assert stats["extra_both_conflict"] == 0, stats
+        assert stats["extra_no_key"] == 0, stats
+        assert stats["output_format"] == "xlsx", stats
+        assert stats["extra_output"] == extra_out_path, stats
+        assert not os.path.exists(os.path.join(temp_dir, "out_异常信息记录.xlsx"))
+
+        wb = load_workbook(out_path, data_only=False)
+        assert wb.sheetnames == ["信息"], wb.sheetnames
+        ws = wb["信息"]
+        assert all(ws.cell(row=2, column=c).value is None for c in range(3, 11))
+        assert ws.cell(row=2, column=11).value == TEXT_CONFLICT
+        assert ws.cell(row=2, column=12).value is None
+        assert ws.cell(row=3, column=3).value == 1.2
+        assert ws.cell(row=3, column=4).value == 1.1
+        assert ws.cell(row=3, column=5).value == -2.5
+        assert ws.cell(row=3, column=6).value == -3.0
+        assert ws.cell(row=3, column=11).value == "原备注2"
+        assert ws.cell(row=3, column=12).value == "否"
+        assert ws.cell(row=4, column=3).value == 1.0
+        assert ws.cell(row=4, column=4).value == 0.9
+        assert ws.cell(row=4, column=12).value == "否"
+        assert ws.cell(row=5, column=3).value == 0.5
+        assert ws.cell(row=5, column=11).value == TEXT_NOT_FOUND
+        assert ws.cell(row=5, column=12).value == "否"
+        for row_no in (6, 7):
+            assert all(ws.cell(row=row_no, column=c).value is None for c in range(3, 11))
+            assert ws.cell(row=row_no, column=11).value == TEXT_CONFLICT
+            assert ws.cell(row=row_no, column=12).value is None
+        assert ws.cell(row=8, column=3).value == 1.0
+        assert ws.cell(row=8, column=11).value == "原备注7"
+        assert ws.cell(row=8, column=12).value == "否"
+        wb.close()
+
+        wb_extra = load_workbook(extra_out_path, data_only=False)
+        assert wb_extra.sheetnames == [EXTRA_SHEET_NAME], wb_extra.sheetnames
+        extra = wb_extra[EXTRA_SHEET_NAME]
+        assert [c.value for c in extra[1]] == [
+            REASON_COLUMN, "姓名", "出生日期", GENDER_FIELD, "额外列",
+            "右眼裸眼视力", "左眼裸眼视力", "右眼球镜", "左眼球镜",
+            "右眼柱镜", "左眼柱镜", "右眼轴位", "左眼轴位",
+        ]
+        assert extra.max_row == 5
+        assert extra.cell(row=2, column=1).value == REASON_DATA_CONFLICT
+        assert extra.cell(row=2, column=2).value == "张三"
+        assert extra.cell(row=3, column=1).value == REASON_DATA_CONFLICT
+        assert extra.cell(row=3, column=2).value == "张三"
+        assert extra.cell(row=4, column=1).value == REASON_NOT_FOUND
+        assert extra.cell(row=4, column=2).value == "王五"
+        assert extra.cell(row=4, column=5).value == "附加"
+        assert extra.cell(row=4, column=6).value == 0.6
+        assert extra.cell(row=4, column=7).value == 0.7
+        assert extra.cell(row=5, column=1).value == REASON_INFO_CONFLICT
+        assert extra.cell(row=5, column=2).value == "周八"
+        wb_extra.close()
+
+        # 信息表未配置 OK 镜列时跳过该规则，不影响其他回填结果
+        info_map_no_ok = {
+            key: value for key, value in mapping(info_header, INFO_FIELDS).items()
+            if key != OK_FIELD
+        }
+        stats_no_ok = run_backfill({
+            "data_path": data_path, "data_sheet": "数据",
+            "info_path": info_path, "info_sheet": "信息",
+            "data_map": mapping(data_header, DATA_FIELDS),
+            "info_map": info_map_no_ok,
+            "output_path": os.path.join(temp_dir, "out_no_ok.xlsx"),
+        })
+        assert stats_no_ok["ok_filled"] == 0, stats_no_ok
+        assert stats_no_ok["matched"] == 3, stats_no_ok
+
+        # 同名同生日无视力数据的记录：不参与冲突判断，但列入异常信息记录
+        filtered_data = os.path.join(temp_dir, "filtered_data.xlsx")
+        filtered_info = os.path.join(temp_dir, "filtered_info.xlsx")
+        filtered_out = os.path.join(temp_dir, "filtered_out.xlsx")
+        filtered_extra = os.path.join(temp_dir, "filtered_extra.xlsx")
+
+        def full_row(name, dob, value, gender="男"):
+            return [name, dob, gender, value, value, -1.0, -1.0, -0.5, -0.5, 180, 180]
+
+        def blank_row(name, dob, gender="男"):
+            return [name, dob, gender] + [None] * 8
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "数据"
+        ws.append(DATA_FIELDS)
+        for row in (
+            full_row("郑十", "2000-01-01", 1.0),
+            blank_row("郑十", "2000/1/1"),
+            full_row("钱十一", "2001-02-02", 1.2),
+            full_row("钱十一", "2001/2/2", 1.3),
+            blank_row("钱十一", "2001-02-02"),
+        ):
+            ws.append(row)
+        wb.save(filtered_data)
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "信息"
+        ws.append(DATA_FIELDS + ["备注", OK_FIELD])
+        ws.append(full_row("郑十", "2000-01-01", 0.5)[:3] + [0.5] * 8 + ["郑备注", None])
+        ws.append(full_row("钱十一", "2001-02-02", 0.5)[:3] + [0.5] * 8 + ["钱备注", None])
+        wb.save(filtered_info)
+
+        filtered_header = read_header(filtered_data, "数据")
+        filtered_info_header = read_header(filtered_info, "信息")
+        stats_filtered = run_backfill({
+            "data_path": filtered_data, "data_sheet": "数据",
+            "info_path": filtered_info, "info_sheet": "信息",
+            "data_map": mapping(filtered_header, DATA_FIELDS),
+            "info_map": mapping(filtered_info_header, INFO_FIELDS),
+            "output_path": filtered_out,
+            "extra_output_path": filtered_extra,
+        })
+        assert stats_filtered["matched"] == 1, stats_filtered
+        assert stats_filtered["unmatched_info"] == 0, stats_filtered
+        assert stats_filtered["conflict_rows"] == 1, stats_filtered
+        assert stats_filtered["conflict_keys"] == 1, stats_filtered
+        assert stats_filtered["ok_filled"] == 1, stats_filtered
+        assert stats_filtered["extra_rows"] == 4, stats_filtered
+        assert stats_filtered["extra_no_vision"] == 2, stats_filtered
+        assert stats_filtered["extra_data_conflict"] == 2, stats_filtered
+        assert stats_filtered["extra_unmatched"] == 0, stats_filtered
+
+        wb = load_workbook(filtered_out, data_only=False)
+        ws = wb["信息"]
+        assert ws.cell(row=2, column=4).value == 1.0
+        assert ws.cell(row=2, column=12).value == "郑备注"
+        assert ws.cell(row=2, column=13).value == OK_DEFAULT
+        assert all(ws.cell(row=3, column=c).value is None for c in range(4, 12))
+        assert ws.cell(row=3, column=12).value == TEXT_CONFLICT
+        assert ws.cell(row=3, column=13).value is None
+        wb.close()
+
+        wb = load_workbook(filtered_extra, data_only=False)
+        extra = wb[EXTRA_SHEET_NAME]
+        assert extra.cell(row=1, column=1).value == REASON_COLUMN
+        assert extra.cell(row=2, column=1).value == REASON_NO_VISION
+        assert extra.cell(row=2, column=2).value == "郑十"
+        assert extra.cell(row=3, column=1).value == REASON_DATA_CONFLICT
+        assert extra.cell(row=4, column=1).value == REASON_DATA_CONFLICT
+        assert extra.cell(row=4, column=5).value == 1.3
+        assert extra.cell(row=5, column=1).value == REASON_NO_VISION
+        assert extra.cell(row=5, column=2).value == "钱十一"
+        wb.close()
+
+        # 性别校验：同名同生日但性别不同 -> 两条记录各自匹配，不再算冲突；
+        # 性别别名（男/M）归一化后仍能匹配；性别缺失 -> 无法匹配。
+        gender_data = os.path.join(temp_dir, "gender_data.xlsx")
+        gender_info = os.path.join(temp_dir, "gender_info.xlsx")
+        gender_out = os.path.join(temp_dir, "gender_out.xlsx")
+        gender_extra = os.path.join(temp_dir, "gender_extra.xlsx")
+
+        def grow(name, dob, gender, value):
+            return [name, dob, gender, value, value, -1.0, -1.0, -0.5, -0.5, 180, 180]
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "数据"
+        ws.append(DATA_FIELDS)
+        ws.append(grow("王小明", "2005-01-02", "男", 1.0))
+        ws.append(grow("王小明", "2005-01-02", "女", 0.8))
+        ws.append(grow("刘洋", "2006-03-04", "m", 1.2))
+        ws.append(grow("陈晨", "2007-05-06", None, 1.1))
+        wb.save(gender_data)
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "信息"
+        ws.append(DATA_FIELDS + ["备注", OK_FIELD])
+        ws.append(grow("王小明", "2005-01-02", "男", 0.5)[:3] + [0.5] * 8 + ["备注男", None])
+        ws.append(grow("王小明", "2005-01-02", "女", 0.5)[:3] + [0.5] * 8 + ["备注女", None])
+        ws.append(grow("刘洋", "2006-03-04", "男性", 0.5)[:3] + [0.5] * 8 + ["备注刘", None])
+        ws.append(grow("陈晨", "2007-05-06", "男", 0.5)[:3] + [0.5] * 8 + ["备注陈", None])
+        wb.save(gender_info)
+
+        stats_gender = run_backfill({
+            "data_path": gender_data, "data_sheet": "数据",
+            "info_path": gender_info, "info_sheet": "信息",
+            "data_map": mapping(read_header(gender_data, "数据"), DATA_FIELDS),
+            "info_map": mapping(read_header(gender_info, "信息"), INFO_FIELDS),
+            "output_path": gender_out,
+            "extra_output_path": gender_extra,
+        })
+        assert stats_gender["matched"] == 3, stats_gender
+        assert stats_gender["conflict_rows"] == 0, stats_gender
+        assert stats_gender["unmatched_info"] == 1, stats_gender
+        assert stats_gender["extra_rows"] == 1, stats_gender
+        assert stats_gender["extra_no_key"] == 1, stats_gender
+        assert stats_gender["ok_filled"] == 4, stats_gender
+        wb = load_workbook(gender_out, data_only=False)
+        ws = wb["信息"]
+        assert ws.cell(row=2, column=4).value == 1.0
+        assert ws.cell(row=2, column=12).value == "备注男"
+        assert ws.cell(row=3, column=4).value == 0.8
+        assert ws.cell(row=3, column=12).value == "备注女"
+        assert ws.cell(row=4, column=4).value == 1.2
+        assert ws.cell(row=5, column=12).value == TEXT_NOT_FOUND
+        wb.close()
+        wb = load_workbook(gender_extra, data_only=False)
+        assert wb[EXTRA_SHEET_NAME].cell(row=2, column=1).value == REASON_NO_KEY
+        wb.close()
+        assert gender_key("男") == gender_key("M") == gender_key("1") == "M"
+        assert gender_key("女") == gender_key("F") == gender_key("2") == "F"
+
+        messy_columns = [
+            (1, "学生姓名"), (2, "出生年月日"), (3, "右眼裸眼视力 "),
+            (4, "左裸眼视力"), (5, "右眼球镜"), (6, "左眼球镜"),
+            (7, "右眼柱镜"), (8, "左眼柱镜"), (9, "右眼轴位"),
+            (10, "左眼轴位"), (11, "备注"), (12, "班级"), (13, GENDER_FIELD),
+        ]
+        expected_guess = {
+            "姓名": 1, "出生日期": 2, GENDER_FIELD: 13,
+            "左眼裸眼视力": 4, "右眼裸眼视力": 3,
+            "左眼球镜": 6, "右眼球镜": 5,
+            "左眼柱镜": 8, "右眼柱镜": 7,
+            "左眼轴位": 10, "右眼轴位": 9, "备注": 11,
+        }
+        assert auto_map_fields(INFO_FIELDS, messy_columns) == expected_guess
+
+        xlwt = None
+        try:
+            xlwt = __import__("xlwt")
+        except Exception:
+            pass
+        if xlwt is not None:
+            xls_data = os.path.join(temp_dir, "data.xls")
+            xls_info = os.path.join(temp_dir, "info.xls")
+            out_xls = os.path.join(temp_dir, "out_from_xls.xls")
+            out_override = os.path.join(temp_dir, "out_override.xls")
+            out_override_extra = os.path.join(temp_dir, "out_override_extra.xls")
+            data_header, data_rows = read_table(data_path, "数据")
+            info_header_check, info_rows = read_table(info_path, "信息")
+            for path, sheet_name, header, rows in (
+                (xls_data, "数据", data_header, data_rows),
+                (xls_info, "信息", info_header_check, info_rows),
+            ):
+                book = xlwt.Workbook()
+                sheet = book.add_sheet(sheet_name)
+                for row_index, row in enumerate([header] + rows):
+                    for col_index, value in enumerate(row):
+                        if value is None:
+                            continue
+                        if isinstance(value, (datetime, date)):
+                            value = value.strftime("%Y-%m-%d")
+                        if path == xls_info and row_index == 1 and col_index == 2:
+                            sheet.write(row_index, col_index, value, xlwt.easyxf('font: bold on'))
+                        else:
+                            sheet.write(row_index, col_index, value)
+                book.add_sheet("无关sheet").write(0, 0, "忽略")
+                book.save(path)
+            assert "数据" in sheet_names(xls_data)
+            stats_xls = run_backfill({
+                "data_path": xls_data, "data_sheet": "数据",
+                "info_path": xls_info, "info_sheet": "信息",
+                "data_map": mapping(data_header, DATA_FIELDS),
+                "info_map": mapping(info_header_check, INFO_FIELDS),
+                "output_path": out_xls,
+            })
+            assert stats_xls["output_format"] == "xls", stats_xls
+            assert stats_xls["matched"] == 3, stats_xls
+            assert stats_xls["extra_rows"] == 4, stats_xls
+            assert stats_xls["extra_data_conflict"] == 2, stats_xls
+            assert stats_xls["ok_filled"] == 4, stats_xls
+            expected_xls_extra = os.path.join(temp_dir, "out_from_xls_异常信息记录.xls")
+            assert stats_xls["extra_output"] == expected_xls_extra, stats_xls
+            assert os.path.isfile(expected_xls_extra)
+            rd = _get_xlrd().open_workbook(out_xls, formatting_info=True)
+            assert rd.sheet_names() == ["信息"], rd.sheet_names()
+            s = rd.sheet_by_name("信息")
+            assert s.cell(2, 2).value == 1.2
+            assert s.cell(2, 3).value == 1.1
+            assert s.cell(2, 10).value == "原备注2"
+            assert s.cell(2, 11).value == OK_DEFAULT
+            assert s.cell(1, 10).value == TEXT_CONFLICT
+            assert s.cell(4, 10).value == TEXT_NOT_FOUND
+            assert s.cell(5, 10).value == TEXT_CONFLICT
+            assert s.cell(6, 10).value == TEXT_CONFLICT
+            xf = rd.xf_list[s.cell(1, 2).xf_index]
+            assert rd.font_list[xf.font_index].bold, "xls 单元格样式未保留"
+            rd.release_resources()
+            rd_extra = _get_xlrd().open_workbook(expected_xls_extra)
+            assert rd_extra.sheet_names() == [EXTRA_SHEET_NAME], rd_extra.sheet_names()
+            sh = rd_extra.sheet_by_index(0)
+            assert sh.cell(0, 0).value == REASON_COLUMN
+            assert sh.cell(1, 0).value == REASON_DATA_CONFLICT
+            assert sh.cell(1, 1).value == "张三"
+            assert sh.cell(3, 0).value == REASON_NOT_FOUND
+            assert sh.cell(3, 1).value == "王五"
+            rd_extra.release_resources()
+
+            stats_override = run_backfill({
+                "data_path": data_path, "data_sheet": "数据",
+                "info_path": info_path, "info_sheet": "信息",
+                "data_map": mapping(data_header, DATA_FIELDS),
+                "info_map": mapping(info_header, INFO_FIELDS),
+                "output_path": out_override,
+                "extra_output_path": out_override_extra,
+                "output_format": "xls",
+            })
+            assert stats_override["output_format"] == "xls", stats_override
+            assert stats_override["extra_output"] == out_override_extra
+            rd2 = _get_xlrd().open_workbook(out_override)
+            assert rd2.sheet_names() == ["信息"], rd2.sheet_names()
+            rd2.release_resources()
+            rd3 = _get_xlrd().open_workbook(out_override_extra)
+            assert rd3.sheet_names() == [EXTRA_SHEET_NAME], rd3.sheet_names()
+            assert rd3.sheet_by_index(0).cell(0, 0).value == REASON_COLUMN
+            rd3.release_resources()
+    return True
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        self_test()
+        print("SELFTEST OK")
+        sys.exit(0)
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.showFullScreen()
+    sys.exit(app.exec())

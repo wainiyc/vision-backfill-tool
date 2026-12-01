@@ -1,0 +1,26 @@
+# 打包中间产物
+_build/
+_spec/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地备份与临时测试数据（含真实模板，不入库）
+_旧版备份/
+_模板检查/
+_diag/
+
+# 生成过程中的临时图片
+_ui*.png
+_pdf_p*.png
+_doc_p*.png
+_chk_*.png
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
