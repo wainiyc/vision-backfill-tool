@@ -16,15 +16,16 @@ from PyQt6.QtGui import (QColor, QFont, QPageLayout, QPageSize, QPainter,
                          QPdfWriter, QPen, QPixmap, QTextDocument)
 from PyQt6.QtWidgets import QApplication
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-MD_PATH = os.path.join(BASE, "开发文档.md")
-ICON_PATH = os.path.join(BASE, "app_icon_256.png")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 仓库根目录
+MD_PATH = os.path.join(ROOT, "docs", "开发文档.md")
+ICON_PATH = os.path.join(ROOT, "assets", "app_icon_256.png")
 
-VERSION = "v5.0.1"
+VERSION = "v5.0.2"
 AUTHOR = "郗旺"
 DOC_DATE = "2026-11-24"
 CJK = "Microsoft YaHei"
-OUT_PDF = os.path.join(BASE, "视力数据回填工具_开发文档_%s.pdf" % VERSION)
+OUT_DIR = os.path.join(ROOT, "docs", "pdf")
+OUT_PDF = os.path.join(OUT_DIR, "视力数据回填工具_开发文档_%s.pdf" % VERSION)
 
 CSS = """
 body { font-family: '%(font)s'; font-size: 10pt; color: #24303f; }
@@ -271,6 +272,7 @@ def draw_cover(painter, page_w, page_h, offset_x, offset_y):
 
 
 def build_pdf(md_text):
+    os.makedirs(OUT_DIR, exist_ok=True)
     writer = QPdfWriter(OUT_PDF)
     writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
     writer.setPageMargins(QMarginsF(17, 15, 17, 13), QPageLayout.Unit.Millimeter)

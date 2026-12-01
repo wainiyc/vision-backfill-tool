@@ -9,9 +9,14 @@
 import math
 from PIL import Image, ImageDraw
 
+from pathlib import Path
+
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+
 BASE = 1024          # 超采样基准，再缩放输出
-OUT_ICO = "app.ico"
-OUT_PNG = "app_icon_preview.png"
+OUT_ICO = ASSETS / "app.ico"
+OUT_PNG = ASSETS / "app_icon_preview.png"
+OUT_ICON_256 = ASSETS / "app_icon_256.png"
 
 
 def lerp(c1, c2, t):
@@ -109,7 +114,7 @@ def build():
     sizes = [16, 24, 32, 48, 64, 128, 256]
     merged.save(OUT_ICO, format="ICO", sizes=[(s, s) for s in sizes])
     # 导出 256 预览，便于检查
-    merged.resize((256, 256), Image.LANCZOS).save("app_icon_256.png")
+    merged.resize((256, 256), Image.LANCZOS).save(OUT_ICON_256)
     print("生成完成：", OUT_ICO, sizes)
 
 

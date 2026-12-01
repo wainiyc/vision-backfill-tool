@@ -50,14 +50,29 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "v5.0.1"
+APP_VERSION = "v5.0.2"
 APP_ICON_NAME = "app.ico"
 
 
 def resource_path(name):
-    """兼容源码运行与 PyInstaller 单文件解包后的资源路径。"""
-    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, name)
+    """定位内置资源（如 app.ico）。
+
+    兼容三种布局：PyInstaller 解包目录（_MEIPASS）、资源与源码同目录、
+    以及仓库布局（src/ 旁边的 assets/）。
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return os.path.join(meipass, name)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = (
+        os.path.join(here, name),
+        os.path.join(os.path.dirname(here), "assets", name),
+        os.path.join(os.path.dirname(here), name),
+    )
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return candidates[0]
 
 
 def app_icon():

@@ -1,24 +1,26 @@
-# 打包中间产物
-_build/
-_spec/
-
-# Python 缓存
+# 构建产物
+build/
 __pycache__/
 *.py[cod]
 *.egg-info/
+
+# 打包输出：只保留当前版本 exe，其余忽略
+dist/*
+!dist/视力数据回填工具.exe
 
 # 本地备份与临时测试数据（含真实模板，不入库）
 _旧版备份/
 _模板检查/
 _diag/
 
-# 生成过程中的临时图片
+# 生成过程临时图片
 _ui*.png
 _pdf_p*.png
 _doc_p*.png
 _chk_*.png
 
-# 系统/编辑器
+# 虚拟环境与编辑器
+.venv/
 .DS_Store
 Thumbs.db
 .vscode/

@@ -16,13 +16,14 @@ from PyQt6.QtGui import (QColor, QFont, QPageLayout, QPageSize, QPainter,
                          QPdfWriter, QPen, QPixmap, QTextDocument)
 from PyQt6.QtWidgets import QApplication
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-ASSETS = os.path.join(BASE, "_pdf_assets")
-ICON_PATH = os.path.join(BASE, "app_icon_256.png")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 仓库根目录
+ASSETS = os.path.join(ROOT, "assets", "screenshots")
+ICON_PATH = os.path.join(ROOT, "assets", "app_icon_256.png")
 
-VERSION = "v5.0.1"
+VERSION = "v5.0.2"
 AUTHOR = "郗旺"
-OUT_PDF = os.path.join(BASE, "视力数据回填工具_使用说明_%s.pdf" % VERSION)
+OUT_DIR = os.path.join(ROOT, "docs", "pdf")
+OUT_PDF = os.path.join(OUT_DIR, "视力数据回填工具_使用说明_%s.pdf" % VERSION)
 CJK = "Microsoft YaHei"
 
 CSS = """
@@ -95,13 +96,13 @@ def build_html(page_w):
         ("② 信息表（回填目标）", "选择要回填的台账文件与工作表，配置字段映射。"),
         ("底部导出区", "选择导出格式与两个输出文件位置，以及「开始回填」按钮、进度条与状态提示。"),
     ]) + figure(
-        "shot_main.png",
+        "main.png",
         "图 1　主界面（默认不启用学籍号匹配，两侧均不显示学籍号映射项）", img_w
     ) + """
 <p>开启「按学籍号匹配」后，两张表都会出现学籍号映射行（带蓝色标签），
 且<b>必须分别配置</b>后才能开始回填。</p>
 """ + figure(
-        "shot_sid_on.png",
+        "sid_on.png",
         "图 2　开启学籍号匹配后，两侧出现学籍号映射行", img_w
     ) + """
 <h1 style="page-break-before:always">五、操作流程</h1>
@@ -345,6 +346,7 @@ def draw_cover(painter, page_w, page_h, offset_x, offset_y):
 
 
 def build_pdf():
+    os.makedirs(OUT_DIR, exist_ok=True)
     writer = QPdfWriter(OUT_PDF)
     writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
     writer.setPageMargins(QMarginsF(17, 15, 17, 13), QPageLayout.Unit.Millimeter)
